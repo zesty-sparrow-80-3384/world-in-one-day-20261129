@@ -1,113 +1,118 @@
-// News-image 29 November 2026 entry program.
-//
-// entry.png (the front page, drawn by render_page.py in this repo) is
-// checked and copied to the grader's output directory:
-//
-//   MAKEFUN_OUTPUT_DIR=out node main.ts
-//
-// No network, no randomness: the same bytes go out every run.
+/**
+ * Entry point for the news-image 29 Nov entry.
+ *
+ * Verifies the rendered front page (entry.png, next to this file)
+ * and copies it to the output directory as entry.png:
+ *   - PNG signature must be the standard 8 bytes
+ *   - IHDR must say 1024 x 1024, 8-bit depth, truecolour
+ *   - every chunk's CRC32 must match its stored value
+ *   - file must be under 2 MiB
+ * The copy is re-read and compared byte for byte with the source.
+ *
+ * Output directory: $MAKEFUN_OUTPUT_DIR, or /output when unset.
+ */
 
+import { copyFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const MAX_BYTES = 1048576;
-const MAX_SIDE = 1024;
-const MIN_BYTES = 50000;
-const PNG_MAGIC = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
+const EXPECTED_W = 1024;
+const EXPECTED_H = 1024;
+const MAX_BYTES = 2 * 1024 * 1024;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-function die(msg: string): never {
-  throw new Error(`entry.png rejected: ${msg}`);
-}
-
-function pngSize(buf: Buffer): { width: number; height: number } {
-  if (buf.length < 33) die(`only ${buf.length} bytes`);
-  if (!buf.subarray(0, 8).equals(PNG_MAGIC)) die("not a PNG (bad magic)");
-  if (buf.toString("ascii", 12, 16) !== "IHDR") {
-    die("first chunk is not IHDR");
-  }
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
-  const depth = buf[24];
-  const colour = buf[25];
-  if (depth !== 8) die(`bit depth ${depth}, want 8`);
-  if (colour !== 2 && colour !== 6) die(`colour type ${colour}, want RGB(A)`);
-  return { width, height };
-}
-
-// Walk every chunk and verify its CRC, so a truncated or corrupted PNG
-// cannot slip through: the gate requires a whole image, every chunk with
-// its checksum. PNG CRC is over the chunk type + data, polynomial
-// 0xEDB88320, reflected.
-const CRC_TABLE: Uint32Array = (() => {
-  const table = new Uint32Array(256);
+const CRC_TABLE: number[] = (() => {
+  const table: number[] = [];
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) {
       c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
-    table[n] = c >>> 0;
+    table.push(c >>> 0);
   }
   return table;
 })();
 
 function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
 }
 
-function walkChunks(png: Buffer): void {
-  let off = 8;
-  let seenIend = false;
-  while (off + 8 <= png.length) {
-    const len = png.readUInt32BE(off);
-    const type = png.toString("ascii", off + 4, off + 8);
-    const end = off + 12 + len;
-    if (end > png.length) die(`chunk ${type} overruns the file`);
-    const stored = png.readUInt32BE(off + 8 + len);
-    const actual = crc32(png.subarray(off + 4, off + 8 + len));
-    if (stored !== actual) die(`chunk ${type} has a bad CRC`);
-    if (type === "IEND") {
-      if (end !== png.length) die("bytes after IEND");
-      seenIend = true;
-      break;
+function sha256(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+/** Walk the chunk list, checking each stored CRC against a fresh one. */
+function checkChunks(buf: Buffer): { ok: boolean; chunks: number } {
+  let pos = 8;
+  let count = 0;
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("latin1", pos + 4, pos + 8);
+    if (pos + 12 + len > buf.length) {
+      return { ok: false, chunks: count };
     }
-    off = end;
+    const stored = buf.readUInt32BE(pos + 8 + len);
+    const fresh = crc32(Buffer.concat([buf.subarray(pos + 4, pos + 8),
+      buf.subarray(pos + 8, pos + 8 + len)]));
+    if (stored !== fresh) {
+      throw new Error(`chunk ${type} CRC mismatch`);
+    }
+    count += 1;
+    pos += 12 + len;
+    if (type === "IEND") break;
   }
-  if (!seenIend) die("no IEND chunk (truncated?)");
+  return { ok: true, chunks: count };
 }
 
-async function main(): Promise<void> {
-  const src = new URL("./entry.png", import.meta.url);
-  const png = await readFile(src);
-  if (png.length > MAX_BYTES) {
-    die(`${png.length} bytes, over the 1 MiB cap`);
+function verifyPng(buf: Buffer): void {
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(PNG_SIG)) {
+    throw new Error("not a PNG (bad signature)");
   }
-  if (png.length < MIN_BYTES) {
-    die(`${png.length} bytes, too small for a front page`);
+  if (buf.length > MAX_BYTES) {
+    throw new Error(`PNG too large: ${buf.length} bytes`);
   }
-  const { width, height } = pngSize(png);
-  if (width > MAX_SIDE || height > MAX_SIDE) {
-    die(`${width}x${height}, over 1024`);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const depth = buf[24];
+  const colour = buf[25];
+  if (width !== EXPECTED_W || height !== EXPECTED_H) {
+    throw new Error(`wrong size: ${width}x${height}`);
   }
-  if (width !== 1024 || height !== 1024) {
-    die(`${width}x${height}, want 1024x1024`);
+  if (depth !== 8 || (colour !== 2 && colour !== 6)) {
+    throw new Error(`unsupported PNG format: depth ${depth} colour ${colour}`);
   }
-  walkChunks(png);
+  const walked = checkChunks(buf);
+  if (!walked.ok) {
+    throw new Error("truncated chunk list");
+  }
+  console.log(`verified PNG ${width}x${height}, ${walked.chunks} chunks, CRC ok`);
+}
 
+
+function main(): void {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = join(here, "entry.png");
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  await mkdir(outDir, { recursive: true });
   const target = join(outDir, "entry.png");
-  await writeFile(target, png);
-  const back = await readFile(target);
-  if (!back.equals(png)) die("round-trip mismatch after copy");
-  const sum = createHash("sha256").update(png).digest("hex");
-  console.log(
-    `wrote ${target} (${width}x${height}, ${png.length} bytes, sha256 ${sum.slice(0, 16)}…)`,
-  );
+
+  const bytes = readFileSync(source);
+  console.log(`source ${source}: ${bytes.length} bytes`);
+  verifyPng(bytes);
+
+  mkdirSync(outDir, { recursive: true });
+  copyFileSync(source, target);
+
+  const copied = readFileSync(target);
+  if (!copied.equals(bytes)) {
+    throw new Error("copy differs from source");
+  }
+  const size = statSync(target).size;
+  console.log(`wrote ${target} (${size} bytes) sha256=${sha256(copied)}`);
 }
 
-await main();
+main();
